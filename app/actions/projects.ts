@@ -6,13 +6,26 @@ import { redirect } from "next/navigation";
 import { and, desc, eq } from "drizzle-orm";
 import { db } from "@/lib/db/client";
 import { agentRuns, analyses, projects, tasks } from "@/lib/db/schema";
-import { cloneRepo, getRepoPath } from "@/lib/git/client";
+import {
+  cloneRepo,
+  getRepoPath,
+  isRemoteGitUrl,
+  normalizeLocalRepoInput,
+  validateLocalRepo,
+} from "@/lib/git/client";
 import { createAgentRun, enqueue } from "@/lib/jobs/queue";
 import { getSetting } from "@/lib/db/queries";
 import { tryDecrypt } from "@/lib/crypto";
 import fs from "node:fs/promises";
+import path from "node:path";
 
 function parseGitUrl(url: string): { name: string; provider: string } {
+  if (!isRemoteGitUrl(url)) {
+    // 本地路径：项目名取目录名（兼容反斜杠/正斜杠/结尾分隔符）
+    const localPath = normalizeLocalRepoInput(url);
+    const name = path.basename(localPath.replace(/[\\/]+$/, "")) || "project";
+    return { name, provider: "local" };
+  }
   const clean = url.replace(/\.git$/, "").replace(/\/$/, "");
   const parts = clean.split("/");
   const name = parts[parts.length - 1] ?? "project";
@@ -26,12 +39,19 @@ function parseGitUrl(url: string): { name: string; provider: string } {
 export async function createProject(formData: FormData) {
   const gitUrl = String(formData.get("gitUrl") ?? "").trim();
   const descriptionRaw = String(formData.get("description") ?? "").trim();
-  if (!gitUrl) return { ok: false, error: "请输入 Git URL" };
+  if (!gitUrl) return { ok: false, error: "请输入 Git URL 或本地仓库路径" };
+
+  const isLocal = !isRemoteGitUrl(gitUrl);
+  if (isLocal) {
+    const check = validateLocalRepo(gitUrl);
+    if (!check.ok) return { ok: false, error: check.error };
+  }
 
   const { name, provider } = parseGitUrl(gitUrl);
   const projectId = randomUUID();
 
-  const githubPatEncrypted = await getSetting("github_pat");
+  // 本地仓库不需要凭证
+  const githubPatEncrypted = isLocal ? null : await getSetting("github_pat");
   const token = githubPatEncrypted ? tryDecrypt(githubPatEncrypted) ?? undefined : undefined;
 
   let localPath: string;

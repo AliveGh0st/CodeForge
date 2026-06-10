@@ -31,17 +31,17 @@ export function NewProjectForm() {
   return (
     <form onSubmit={onSubmit} className="space-y-4">
       <div className="space-y-2">
-        <Label htmlFor="gitUrl">Git URL</Label>
+        <Label htmlFor="gitUrl">Git URL 或本地路径</Label>
         <Input
           id="gitUrl"
-          placeholder="https://github.com/vercel/swr"
+          placeholder="https://github.com/vercel/swr 或 C:\Users\me\my-repo"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
           required
           disabled={pending}
         />
         <p className="text-xs text-muted-foreground">
-          支持 HTTPS URL。SSH URL 在 Phase 3 支持。
+          支持 HTTPS URL 和本地 git 仓库路径（自动识别）。SSH URL 在 Phase 3 支持。
         </p>
       </div>
       <div className="space-y-2">

@@ -2,7 +2,8 @@ import "server-only";
 import simpleGit, { type SimpleGit } from "simple-git";
 import path from "node:path";
 import fs from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import { REPOS_DIR } from "../db/client";
 
 export interface CloneOptions {
@@ -23,6 +24,53 @@ export function getRepoPath(projectId: string): string {
   return path.join(REPOS_DIR, projectId);
 }
 
+/** 远程 HTTPS URL 之外的输入(盘符路径、file:// 等)按本地仓库处理 */
+export function isRemoteGitUrl(input: string): boolean {
+  return /^https?:\/\//i.test(input.trim());
+}
+
+/** 把 file:// URL 还原为本地文件系统路径;非 file:// 原样返回 */
+export function normalizeLocalRepoInput(input: string): string {
+  const trimmed = input.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+export type LocalRepoCheck =
+  | { ok: true; absPath: string }
+  | { ok: false; error: string };
+
+/** 校验本地路径是一个可接入的 git 仓库 */
+export function validateLocalRepo(input: string): LocalRepoCheck {
+  const raw = normalizeLocalRepoInput(input);
+  const absPath = path.resolve(raw);
+  if (!existsSync(absPath)) {
+    return { ok: false, error: `路径不存在：${absPath}` };
+  }
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    return { ok: false, error: `无法访问路径：${absPath}` };
+  }
+  if (!st.isDirectory()) {
+    return { ok: false, error: `路径不是目录：${absPath}` };
+  }
+  if (!existsSync(path.join(absPath, ".git"))) {
+    return {
+      ok: false,
+      error: `该目录不是 git 仓库（缺少 .git）：${absPath}`,
+    };
+  }
+  return { ok: true, absPath };
+}
+
 function injectTokenIntoUrl(url: string, token: string): string {
   try {
     const u = new URL(url);
@@ -40,9 +88,28 @@ export async function cloneRepo(opts: CloneOptions): Promise<CloneResult> {
   if (existsSync(target)) {
     await fs.rm(target, { recursive: true, force: true });
   }
-  const url = opts.token ? injectTokenIntoUrl(opts.gitUrl, opts.token) : opts.gitUrl;
+
+  let url: string;
+  if (isRemoteGitUrl(opts.gitUrl)) {
+    url = opts.token ? injectTokenIntoUrl(opts.gitUrl, opts.token) : opts.gitUrl;
+  } else {
+    // 本地仓库：转成 file:// URL 再 clone。
+    // git 对裸本地路径走 local transport，会忽略 --depth（浅 clone 不生效）；
+    // file:// 强制普通 transport，行为与远程一致。不注入 PAT。
+    const check = validateLocalRepo(opts.gitUrl);
+    if (!check.ok) throw new Error(check.error);
+    url = pathToFileURL(check.absPath).toString();
+  }
+
   const git = simpleGit();
-  await git.clone(url, target, ["--depth", String(opts.depth ?? 100), "--single-branch"]);
+  const cloneArgs = ["--depth", String(opts.depth ?? 100), "--single-branch"];
+  // Windows 默认 260 字符路径上限：深层嵌套的仓库(如内嵌 FreeRTOS 源码)
+  // 加上 .codeforge/repos/<uuid>/ 前缀后会超限,checkout 报 "Filename too long"。
+  // clone -c 会把配置写入新仓库,clone 期间和后续 pull 都生效。
+  if (process.platform === "win32") {
+    cloneArgs.unshift("-c", "core.longpaths=true");
+  }
+  await git.clone(url, target, cloneArgs);
 
   const repoGit = simpleGit(target);
   const branch = (await repoGit.revparse(["--abbrev-ref", "HEAD"])).trim() || "main";
@@ -287,18 +354,58 @@ async function fallbackWalkAndIndex(root: string): Promise<WalkResult> {
   };
 }
 
+/** linguist-js 逐文件读内容做启发式分析，超过这个规模直接走快速扫描 */
+const LINGUIST_MAX_FILES = 4_000;
+const LINGUIST_TIMEOUT_MS = 90_000;
+
+/** 快速统计文件数，到 cap 即停，用于决定是否值得跑 linguist */
+async function countFilesUpTo(root: string, cap: number): Promise<number> {
+  let count = 0;
+  async function walk(dir: string): Promise<void> {
+    if (count > cap) return;
+    let items;
+    try {
+      items = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (count > cap) return;
+      if (IGNORE_DIRS.has(item.name)) continue;
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        await walk(full);
+      } else if (item.isFile()) {
+        count++;
+      }
+    }
+  }
+  await walk(root);
+  return count;
+}
+
 /**
  * 用 GitHub Linguist（JS 端口）分析仓库语言分布。
  * 自动处理：扩展名 / shebang / 文件名 / modeline / .gitattributes /
  * vendored 目录（third_party 等）/ generated 文件 / minified / 二进制。
  * 比自己维护扩展名表准确得多。
+ *
+ * 大仓库（> LINGUIST_MAX_FILES 个文件）或超时/出错时降级为扩展名快速扫描：
+ * linguist 在数千文件的仓库上会阻塞事件循环数分钟，整个应用（含日志流）失去响应。
  */
 export async function walkAndIndexFiles(projectId: string): Promise<WalkResult> {
   const root = getRepoPath(projectId);
+
+  const approxCount = await countFilesUpTo(root, LINGUIST_MAX_FILES);
+  if (approxCount > LINGUIST_MAX_FILES) {
+    return fallbackWalkAndIndex(root);
+  }
+
   let result: LinguistAnalyzeResult;
+  let timer: NodeJS.Timeout | undefined;
   try {
     const linguist = resolveLinguist();
-    result = await linguist(root, {
+    const analysis = linguist(root, {
       offline: true,           // 用内置数据，不联网拉更新
       keepVendored: false,     // 排除 vendor/
       keepBinary: false,       // 排除二进制
@@ -310,14 +417,19 @@ export async function walkAndIndexFiles(projectId: string): Promise<WalkResult> 
       checkShebang: true,      // 无扩展名脚本读 #! 行
       checkModeline: true,     // 读 vim/emacs modeline
     });
-  } catch (err) {
-    // 某些打包运行时会把 linguist-js 内部路径映射到虚拟目录（如 C:\ROOT），
-    // 导致 ext/languages.yml 读取失败。降级到内置扫描，保证分析流程可继续。
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.includes("languages.yml") && !msg.includes("linguist-js")) {
-      throw err;
-    }
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("linguist 分析超时")),
+        LINGUIST_TIMEOUT_MS
+      );
+    });
+    result = await Promise.race([analysis, timeout]);
+  } catch {
+    // 超时、打包运行时把 linguist 内部路径映射到虚拟目录（languages.yml 读不到）、
+    // 长路径等任何失败：降级到内置扫描，保证分析流程可继续。
     return fallbackWalkAndIndex(root);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   // linguist 只按语言聚合；我们按需补文件数

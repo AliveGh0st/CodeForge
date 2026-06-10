@@ -99,6 +99,10 @@ async function handleAnalyze(payload: JobPayload["analyze_project"]) {
   }
 
   try {
+    appendAgentRunLog(runId, {
+      kind: "info",
+      message: "开始文件与语言索引（大仓库走快速扫描）",
+    });
     const walk = await walkAndIndexFiles(projectId);
     db.delete(filesIndex).where(eq(filesIndex.projectId, projectId)).run();
     for (const f of walk.files) {
