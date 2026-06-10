@@ -64,15 +64,8 @@ npm run db:push
 
 ### 4. 配置 API Key
 
-两种方式（任选其一）：
-
-**A) 通过 UI**：启动应用后到 `/settings` 页面填写
-
-**B) 通过环境变量**：复制 `.env.local.example` 为 `.env.local`，填入：
-
-```env
-ANTHROPIC_API_KEY=sk-ant-...
-```
+启动应用后到 `/settings` 页面填写 API Key（以及可选的 Base URL / 模型）。
+配置只保存在本地 SQLite，不读取 `ANTHROPIC_*` 环境变量，避免被 cc-switch 等工具注入的全局变量覆盖。
 
 ### 5. 启动
 
@@ -84,7 +77,7 @@ npm run dev
 
 ## 使用流程
 
-1. 在 `/settings` 填入 Anthropic API Key（如果没通过 env 配置）→ 点击「测试连接」
+1. 在 `/settings` 填入 Anthropic API Key → 点击「测试连接」
 2. 点击「新建项目」，输入任意公开 Git URL（建议先用小仓库，比如 `https://github.com/sindresorhus/is-odd`）
 3. 等待 clone + AI 分析完成（通常 30s~2min）
 4. 查看 Overview 页的图表和分析摘要

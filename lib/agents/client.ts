@@ -5,6 +5,7 @@ import { query, type Options, type SDKMessage } from "@anthropic-ai/claude-agent
 import { getSetting } from "../db/queries";
 import { tryDecrypt } from "../crypto";
 import { getRepoPath } from "../git/client";
+import { DATA_DIR } from "../db/client";
 
 export const DEFAULT_MODEL = "claude-sonnet-4-6";
 
@@ -56,28 +57,27 @@ export interface AgentEvent {
   error?: string;
 }
 
+// 配置只来自应用内设置页（SQLite），不读取环境变量。
+// 本机若装有 cc-switch 等工具会全局注入 ANTHROPIC_* 环境变量，
+// 环境变量回退会导致实际生效的 key / base URL 与设置页不一致。
+
 export async function getApiKey(): Promise<string | null> {
   const encrypted = await getSetting("anthropic_api_key");
   if (encrypted) {
     const decrypted = tryDecrypt(encrypted);
     if (decrypted) return decrypted;
   }
-  const fromEnv = process.env.ANTHROPIC_API_KEY;
-  return fromEnv ?? null;
+  return null;
 }
 
 export async function getBaseUrl(): Promise<string | undefined> {
   const stored = await getSetting("anthropic_base_url");
-  if (stored && stored.length > 0) return stored;
-  const fromEnv = process.env.ANTHROPIC_BASE_URL;
-  return fromEnv && fromEnv.length > 0 ? fromEnv : undefined;
+  return stored && stored.length > 0 ? stored : undefined;
 }
 
 export async function getModel(): Promise<string> {
   const stored = await getSetting("anthropic_model");
-  if (stored && stored.length > 0) return stored;
-  const fromEnv = process.env.ANTHROPIC_MODEL;
-  return fromEnv && fromEnv.length > 0 ? fromEnv : DEFAULT_MODEL;
+  return stored && stored.length > 0 ? stored : DEFAULT_MODEL;
 }
 
 export async function hasApiKey(): Promise<boolean> {
@@ -151,11 +151,21 @@ export async function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
     ...process.env,
     // 明确传递项目工作目录，避免某些工具链读取到父进程目录。
     PWD: cwd,
-    // 清理父进程可能泄露的 auth 环境变量，只保留我们明确设置的
+    // 清理父进程可能泄露的 auth / 模型重定向环境变量（如 cc-switch 全局注入），
+    // 只保留我们明确设置的
     ANTHROPIC_API_KEY: undefined,
     ANTHROPIC_AUTH_TOKEN: undefined,
     ANTHROPIC_BASE_URL: undefined,
     ANTHROPIC_MODEL: undefined,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: undefined,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: undefined,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: undefined,
+    ANTHROPIC_SMALL_FAST_MODEL: undefined,
+    CLAUDE_CODE_SUBAGENT_MODEL: undefined,
+    // 隔离 claude.exe 的配置目录。默认它会读 ~/.claude/settings.json，
+    // cc-switch 等工具正是往那里写 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN，
+    // 优先级高于进程环境变量，会覆盖设置页的配置。
+    CLAUDE_CONFIG_DIR: path.join(DATA_DIR, "claude-config"),
     // 伪装成交互式 CLI，而不是 SDK 调用。
     // claude.exe 的 User-Agent 拼成 `claude-cli/X (external, ${CLAUDE_CODE_ENTRYPOINT ?? "cli"}...)`，
     // SDK 默认会把它设成 "sdk-ts"，导致 UA 变成 (external, sdk-ts; agent-sdk/X)。
